@@ -108,13 +108,17 @@ object WorkoutMachineCoupling {
         WorkoutSession.start()
     }
 
-    @Synchronized
+    /** Session's monitor first, then this — the order every transition and console reading takes. */
     fun attach() {
-        if (attached) return
-        lastState = WorkoutSession.state
-        beltMoving = null
-        WorkoutSession.addListener(::onTransition)
-        attached = true
+        synchronized(WorkoutSession) {
+            synchronized(this) {
+                if (attached) return
+                lastState = WorkoutSession.state
+                beltMoving = null
+                WorkoutSession.addListener(::onTransition)
+                attached = true
+            }
+        }
     }
 
     /**
@@ -156,11 +160,28 @@ object WorkoutMachineCoupling {
             return
         }
         val moving = GlassOsClient.ConsoleState.beltMayBeMoving(consoleState) ?: return
-        val previous = synchronized(this) {
-            val was = beltMoving
-            beltMoving = moving
-            was
+        // Under the session's monitor, then this — the order every transition takes. A resume
+        // refusal checks its token and reverts under that same monitor, so it falls wholly before
+        // or wholly after this reading, never with the reading landing between its check and its
+        // revert, where it would be lost behind a pause it should have prevented.
+        synchronized(WorkoutSession) {
+            val previous = synchronized(this) {
+                val was = beltMoving
+                beltMoving = moving
+                // A console saying its belt may be moving outranks any resume refusal still on its
+                // way back: that answer was judged on an older reading. With the session already
+                // running this is no transition, so [onTransition] cannot be relied on to retire it.
+                // A refusal that took the monitor first has already paused the session, and this
+                // reading then follows as an edge and resumes it to match.
+                if (moving) ++resumeToken
+                was
+            }
+            followConsole(previous, moving, consoleState)
         }
+    }
+
+    /** Called under [WorkoutSession]'s monitor, so the state read here is the state acted on. */
+    private fun followConsole(previous: Boolean?, moving: Boolean, consoleState: String?) {
         try {
             when (consoleFollowUp(previous, moving, WorkoutSession.state)) {
                 ConsoleFollowUp.NOTHING -> return
@@ -168,6 +189,11 @@ object WorkoutMachineCoupling {
                 ConsoleFollowUp.PAUSE -> {
                     Log.i(TAG, "console stopped the belt; pausing the session to match")
                     adopt { WorkoutSession.pause() }
+                    // The one console pause a rider needs explained: the clip came off, and the
+                    // console's own screen does not say so.
+                    if (consoleState == GlassOsClient.ConsoleState.SAFETY_KEY_REMOVED_NAME) {
+                        OverlayService.reportSafetyKeyOut()
+                    }
                 }
 
                 ConsoleFollowUp.RESUME -> {
@@ -327,6 +353,10 @@ object WorkoutMachineCoupling {
         val previous = synchronized(this) {
             val state = lastState
             lastState = next
+            // Every transition retires a resume answer still in flight, adopted ones included: a
+            // console paused and resumed from its own buttons while Stride's resume was pending has
+            // moved on, and that older answer must not pause the session over a running belt.
+            ++resumeToken
             state
         }
         // A session ending is the end of what the console was doing too, whoever ended it. Leaving
@@ -386,6 +416,7 @@ object WorkoutMachineCoupling {
         // answer.
         val retired = synchronized(this) {
             ++startToken
+            ++resumeToken
             pendingWatchdog.also { pendingWatchdog = null }
         }
         retired?.let { watchdog.removeCallbacks(it) }
@@ -467,13 +498,87 @@ object WorkoutMachineCoupling {
                 }
             }
 
-            previous == WorkoutSession.State.RUNNING && next == WorkoutSession.State.PAUSED ->
+            previous == WorkoutSession.State.RUNNING && next == WorkoutSession.State.PAUSED -> {
                 MachineCoordinator.pause()
+            }
 
-            previous == WorkoutSession.State.PAUSED && next == WorkoutSession.State.RUNNING ->
-                MachineCoordinator.resume()
+            previous == WorkoutSession.State.PAUSED && next == WorkoutSession.State.RUNNING -> {
+                // Already bumped for this transition by [onTransition]; this resume owns that value.
+                val token = synchronized(this) { resumeToken }
+                MachineCoordinator.resume { outcome -> onResumeSettled(token, outcome) }
+            }
         }
     }
+
+    /**
+     * Which resume is current, so a late answer cannot pause a session that has moved on. Bumped by
+     * every session transition, under [WorkoutSession]'s monitor, which every transition holds, and
+     * by every console reading that says the belt may be moving.
+     */
+    private var resumeToken = 0
+
+    /** Runs between a resume refusal's staleness check and its revert. Tests only. */
+    @Volatile
+    internal var beforeResumeRevertForTest: (() -> Unit)? = null
+
+    /**
+     * Put the session back to paused when the console refused the resume, and say why.
+     *
+     * Before this, a resume was fire-and-forget: with the safety key still out, or a console that
+     * acknowledged the resume and stayed paused, the overlay went back to counting a workout over a
+     * belt that was standing still. Adopted rather than commanded, because the console is already
+     * paused — sending it a pause would be echoing its own state back at it.
+     *
+     * Checked and reverted under [WorkoutSession]'s monitor, the one every transition holds while
+     * notifying, so no pause, stop or second resume can land between deciding this answer is
+     * current and acting on it. The same lock order as every transition: session, then this.
+     */
+    private fun onResumeSettled(token: Int, outcome: MachineCoordinator.Outcome) {
+        val reverted = synchronized(WorkoutSession) {
+            val stale = synchronized(this) { token != resumeToken }
+            if (resumeSettlement(outcome, stale, WorkoutSession.state) == ResumeSettlement.IGNORE) {
+                return@synchronized false
+            }
+            beforeResumeRevertForTest?.invoke()
+            adopt { WorkoutSession.pause() }
+            true
+        }
+        if (!reverted) return
+        val detail = (outcome as MachineCoordinator.Outcome.Rejected).reason
+        Log.w(TAG, "resume refused by the machine; paused the session to match: $detail")
+        OverlayService.reportResumeRefused(detail)
+    }
+}
+
+/** What a resume's answer asks of the session. */
+internal enum class ResumeSettlement {
+    /** Leave the session alone. */
+    IGNORE,
+
+    /** The console did not resume: put the session back to paused and tell the rider. */
+    REVERT,
+}
+
+/**
+ * Decide what a resume's answer means for the session.
+ *
+ * Only a refusal reverts. A refusal is the console saying — or the coordinator having watched it
+ * stay paused — that the belt did not move, so a paused screen is the true one. Silence is left as
+ * it always was: an unanswered resume may be a reply lost behind a belt that did restart, and
+ * pausing the screen over a moving belt is the worse of the two wrong answers.
+ *
+ * Stale answers and sessions that are no longer running are ignored: the rider has paused, ended
+ * or resumed again since, and that newer action owns the screen.
+ */
+internal fun resumeSettlement(
+    outcome: MachineCoordinator.Outcome,
+    stale: Boolean,
+    state: WorkoutSession.State,
+): ResumeSettlement = when {
+    stale -> ResumeSettlement.IGNORE
+    state != WorkoutSession.State.RUNNING -> ResumeSettlement.IGNORE
+    outcome is MachineCoordinator.Outcome.Rejected -> ResumeSettlement.REVERT
+    else -> ResumeSettlement.IGNORE
 }
 
 /** What a transition into IDLE asks of the machine. */

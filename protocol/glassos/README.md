@@ -238,3 +238,45 @@ canSetSpeed = true           canSetIncline = true
 
 This is Stride's `ControlRanges`, straight from the machine. Note `minKph`: inside a workout there
 is no zero speed, so the speed rail correctly starts at 1 mph rather than 0.
+
+## The safety key and the idle-mode lockout, 2026-11-27
+
+Measured on a Commercial 1750 that would not start after its safety key had been out. Run on an
+**empty** treadmill.
+
+**GlassOS releases the idle-mode lockout once, at boot, and only if the console is IDLE.** Booted
+with the key out, its init gives up and never tries again:
+
+```
+13:10:01.576 INFO FITPRO2 Unable to set IdleModeLockoutState to UNLOCKED because the console is not IDLE, and is SAFETY_KEY_REMOVED instead
+```
+
+**A locked console acknowledges a start it will not perform.** With the key back in and the
+console reading `IDLE`, `StartNewWorkout` answered `success`, and the controller refused the
+transition behind it. The belt never moved:
+
+```
+14:04:25.747 WARN FITPRO2 Could not set CONSOLE_STATE to WARM_UP
+14:04:25.747 WARN FITPRO2 Error in request 02-02-06-5A-02-00-00-00-40: CONSOLE:ERROR - ErrorData(erroneousRequestType=WRITE, errorType=WRITE_VALUE_NOT_ALLOWED, errorInfo=FeatureId written to WORKOUT_STATE, value was not allowed 2.0)
+```
+
+**`IdleModeLockoutService/SetIdleModeLockout` releases it.** Request
+`IdleModeLockoutMessage { state: LOCK_STATE_UNLOCKED }` (wire `08 01`), answered
+`IdleModeLockoutResult { idleModeLockoutState: LOCK_STATE_UNLOCKED }` (wire `10 01`) in about
+1.5 s. From IDLE it logs `Changed IDLE_MODE_LOCKOUT from LOCKED to UNLOCKED`, and the next start
+ran the belt. Sent to a console that is already unlocked it is a no-op (`No values to set when
+trying to set: IDLE_MODE_LOCKOUT -> UNLOCKED`), so Stride sends it before every start, at the first
+`IDLE` of every new connection, and at the first `IDLE` after any `SAFETY_KEY_REMOVED`, `LOCKED` or
+`DISCONNECTED` reading.
+
+**With the key out**, `Connect` answers `SAFETY_KEY_REMOVED`, the workout state reads `DMK`, and
+`WorkoutService/Stop` is refused (`WRITE_VALUE_NOT_ALLOWED`). Nothing that moves the belt is worth
+sending until the key is back.
+
+**Key pulled mid-workout:** `WORKOUT → SAFETY_KEY_REMOVED`, then `PAUSED` when it goes back in, with
+the lockout still released. `Resume` from `PAUSED` returned to `WORKOUT`.
+
+**The acknowledgement follows the state change.** The `StartNewWorkout` reply was sent after the
+console reached `WARM_UP`, and the `Resume` reply after `PAUSED → WORKOUT`, so the first
+`GetConsoleState` after the ack already shows a start that ran. Stride still watches for up to four
+seconds before treating a console that stayed at rest as a refusal.

@@ -148,6 +148,21 @@ class OverlayService : Service() {
         fun reportStartRefused(detail: String) {
             val svc = active ?: return
             svc.mainHandler.post {
+                if (detail == MachineLink.SAFETY_KEY_OUT_START && !StopEscalation.active) {
+                    // Its own card, because the generic one is wrong in every line for this case:
+                    // the console did not malfunction, and nothing about it needs a stop.
+                    svc.showFixIt(
+                        title = "Clip in the safety key",
+                        body = "The treadmill won't start while the safety key is out. Clip it " +
+                            "back onto the console, then try again.",
+                        where = null,
+                        actionLabel = "Try again",
+                        dismissLabel = "Not now",
+                    ) {
+                        WorkoutMachineCoupling.retryStart()
+                    }
+                    return@post
+                }
                 svc.showFixIt(
                     title = "The treadmill didn't start",
                     body = if (MachineLink.consoleDetached) {
@@ -163,6 +178,59 @@ class OverlayService : Service() {
                 ) {
                     WorkoutMachineCoupling.retryStart()
                 }
+            }
+        }
+
+        /**
+         * Tell the rider their resume did not take, and leave the next tap to them.
+         *
+         * The session has already been put back to paused by [WorkoutMachineCoupling]. The action
+         * is a resume because that is what the rider was trying to do — but it is their tap, never
+         * an automatic retry, because the belt restarting on its own is exactly what must not
+         * happen with someone standing on it.
+         */
+        fun reportResumeRefused(detail: String) {
+            val svc = active ?: return
+            svc.mainHandler.post {
+                // Never over the stop escalation, which only its own acknowledgement may close.
+                if (StopEscalation.active) return@post
+                val keyOut = detail == MachineLink.SAFETY_KEY_OUT_RESUME
+                svc.showFixIt(
+                    title = if (keyOut) "Clip in the safety key" else "The treadmill didn't resume",
+                    body = if (keyOut) {
+                        "Your workout is paused. Clip the safety key back onto the console, then " +
+                            "tap Resume."
+                    } else {
+                        "Your workout is still paused."
+                    },
+                    where = detail.takeIf { !keyOut && it.isNotBlank() },
+                    actionLabel = "Resume",
+                    dismissLabel = "Not now",
+                ) {
+                    WorkoutSession.resume()
+                }
+            }
+        }
+
+        /**
+         * Say why the console paused itself when the safety key came off mid-workout.
+         *
+         * The console's own screen on a Commercial 1750 does not, and a rider who pulled the clip by
+         * accident has no other way to learn why their belt stopped. Acknowledge only: resuming is
+         * the rider's call once the key is back, from the Resume button they already have.
+         */
+        fun reportSafetyKeyOut() {
+            val svc = active ?: return
+            svc.mainHandler.post {
+                if (StopEscalation.active) return@post
+                svc.showFixIt(
+                    title = "The safety key is out",
+                    body = "Your workout is paused. Clip the safety key back onto the console, " +
+                        "then tap Resume.",
+                    where = null,
+                    actionLabel = "OK",
+                    dismissLabel = null,
+                ) {}
             }
         }
 

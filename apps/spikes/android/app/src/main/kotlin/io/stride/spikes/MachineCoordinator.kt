@@ -138,6 +138,19 @@ object MachineCoordinator {
      */
     private const val MAX_STATE_READS = 3
 
+    /**
+     * How long a start or resume the console acknowledged has to show up in the console's own state.
+     *
+     * Generous on purpose. Measured on a Commercial 1750, `StartNewWorkout` replied with the console
+     * already in WARM_UP, and a Resume took it from PAUSED to WORKOUT inside one poll — so a healthy
+     * console passes on the first sample and this only bounds how long a refusing one is watched.
+     * Internal and mutable so tests do not spend four seconds proving a negative.
+     */
+    @Volatile
+    internal var motionConfirmMs: Long = 4_000L
+
+    private const val MOTION_CONFIRM_SAMPLE_MS = 250L
+
     private const val MPH_TO_KPH = 1.609344
 
     /** The outcome of one command, as the UI should describe it. */
@@ -438,6 +451,16 @@ object MachineCoordinator {
                     },
                 )
             }
+            // The safety key, before anything is sent. With the key out GlassOS refuses the clearing
+            // stop below, and that refusal used to reach the rider as "The console would not end its
+            // previous workout" — true, and no help to someone whose only problem is a clip on the
+            // floor. Checked again on the workout state below, because a recent handshake answers
+            // without a console state to look at.
+            if (connected is MachineLink.ConnectResult.Attached &&
+                connected.state == GlassOsClient.ConsoleState.SAFETY_KEY_REMOVED
+            ) {
+                return@submit Outcome.Rejected(MachineLink.SAFETY_KEY_OUT_START)
+            }
             // Re-read rather than trusting one miss: a null here is "we could not ask", which on the
             // GlassOS path is often a single dropped RPC and on the direct path is a dropped frame.
             var state = it.workoutState()
@@ -446,6 +469,9 @@ object MachineCoordinator {
                 if (!settle()) return@submit Outcome.Failed("Interrupted")
                 state = it.workoutState()
                 reads++
+            }
+            if (state == GlassOsCommands.WORKOUT_DMK) {
+                return@submit Outcome.Rejected(MachineLink.SAFETY_KEY_OUT_START)
             }
 
             val observedSpeed = MachineLink.observedSpeedMph
@@ -480,6 +506,16 @@ object MachineCoordinator {
             // console-side allowance this app can rely on. `IDLE` really is required.
             val cleared = clearWorkout(it, state)
             if (!cleared) return@submit Outcome.Failed("The console would not end its previous workout")
+            if (generation.get() != gen) return@submit Outcome.Superseded
+            // Every start, not only after a key-out boot. GlassOS releases its idle lockout once at
+            // boot and never again, and a console it skipped acknowledges starts while refusing them.
+            // Stride cannot see the lock — GetIdleModeLockout reads UNKNOWN while it is on — so it
+            // releases it unconditionally. On an unlocked console this changes nothing and moves
+            // nothing; on a locked one it is the difference between a workout and a rider staring
+            // at a belt that never moves. A failed release is logged and the start still goes out:
+            // the confirmation below is what decides whether it worked.
+            val released = it.releaseIdleLockout()
+            if (released !is MachineAck.Ok) Log.w(TAG, "idle lockout release before start: $released")
             // Re-checked immediately before the one command here that can set the belt in motion.
             // Everything above blocks — the handshake, the state reads, and the clearing loop each wait
             // on the console — so by now the rider may have cancelled, or the start watchdog may have
@@ -487,8 +523,61 @@ object MachineCoordinator {
             // screen that shows no workout. The stop that follows a cancel would catch it a moment
             // later, but a moment is exactly what must not happen on a machine someone is standing on.
             if (generation.get() != gen) return@submit Outcome.Superseded
-            it.startWorkout().toOutcome()
+            val started = it.startWorkout().toOutcome()
+            if (started !is Outcome.Ok) return@submit started
+            confirmMotion(it, gen, START_NEVER_RAN, MachineLink.SAFETY_KEY_OUT_START)
         }
+    }
+
+    /**
+     * Shown when a start was acknowledged and the console never left a resting state.
+     *
+     * The case this exists for: a console that booted with its safety key out keeps an idle lockout
+     * GlassOS never releases, and from then on it answers `StartNewWorkout` with success while its
+     * controller logs `Could not set CONSOLE_STATE to WARM_UP`. Stride used to report that as a
+     * started workout over a stationary belt.
+     */
+    internal const val START_NEVER_RAN: String =
+        "The console accepted the start, but the treadmill never started. Check the safety key is " +
+            "clipped in, then press Start again."
+
+    internal const val RESUME_NEVER_RAN: String =
+        "The console accepted the resume, but the treadmill stayed paused. Check the safety key is " +
+            "clipped in, then tap Resume again."
+
+    /**
+     * Watch the console's own state until it shows the belt under power, after a command that was
+     * supposed to put it there and was acknowledged.
+     *
+     * An acknowledgement is the console accepting the request, not the motor controller acting on it,
+     * and on GlassOS those two can disagree indefinitely. A transport that cannot report a console
+     * state answers null and is trusted, exactly as before; so is an unreadable sample, because "we
+     * could not ask" is not "it did not start". So is DISCONNECTED: GlassOS losing its lower board
+     * says nothing about whether the belt is turning. Only a definite resting state, still there when
+     * the window closes, is a refusal.
+     */
+    private fun confirmMotion(commands: MachineCommands, gen: Int, neverRan: String, keyOut: String): Outcome {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(motionConfirmMs)
+        var last: Int? = null
+        while (true) {
+            if (generation.get() != gen) return Outcome.Superseded
+            val state = commands.readConsoleState() ?: return Outcome.Ok
+            last = state
+            if (state == GlassOsClient.ConsoleState.SAFETY_KEY_REMOVED) return Outcome.Rejected(keyOut)
+            if (state != GlassOsClient.ConsoleState.DISCONNECTED &&
+                GlassOsClient.ConsoleState.beltMayBeMoving(GlassOsClient.ConsoleState.name(state)) != false
+            ) {
+                return Outcome.Ok
+            }
+            if (System.nanoTime() >= deadline) break
+            if (!settle(MOTION_CONFIRM_SAMPLE_MS)) return Outcome.Failed("Interrupted")
+        }
+        if (last == GlassOsClient.ConsoleState.DISCONNECTED) {
+            Log.w(TAG, "console reported DISCONNECTED after an acknowledged command; trusting the ack")
+            return Outcome.Ok
+        }
+        Log.w(TAG, "acknowledged command left the console in ${GlassOsClient.ConsoleState.name(last)}")
+        return Outcome.Rejected(neverRan)
     }
 
     /** Wait out a console state transition. Returns false if the wait was interrupted. */
@@ -570,7 +659,47 @@ object MachineCoordinator {
 
     fun pause() = submit("Pause") { it.pause().toOutcome() }
 
-    fun resume() = submit("Resume") { it.resume().toOutcome() }
+    /**
+     * Resume a paused workout, and confirm the console actually did.
+     *
+     * The rider's own tap, always: nothing in Stride resumes a belt on its own, including after the
+     * safety key goes back in. What this adds is that a resume the console cannot act on is said so
+     * — refused up front when the key is still out, and refused afterwards when the console
+     * acknowledged it and stayed paused — instead of leaving the overlay counting a workout over a
+     * belt that is standing still.
+     *
+     * Live-verified on a Commercial 1750 with the key pulled mid-workout and clipped back in: the
+     * console went WORKOUT → SAFETY_KEY_REMOVED → PAUSED, and Resume from there took it to WORKOUT.
+     */
+    fun resume(onDone: ((Outcome) -> Unit)? = null) {
+        val gen = generation.get()
+        submit("Resume", onDone = onDone, jobGeneration = gen) {
+            // Checked rather than discovered: what GlassOS does with a Resume while the key is out
+            // has not been observed, and finding out on a rider is the wrong way to learn.
+            if (it.readConsoleState() == GlassOsClient.ConsoleState.SAFETY_KEY_REMOVED) {
+                return@submit Outcome.Rejected(MachineLink.SAFETY_KEY_OUT_RESUME)
+            }
+            // The read above blocks, and a stop that arrives during it waits behind this job. A
+            // resume sent after that stop was asked for would restart the belt the rider just ended.
+            if (generation.get() != gen) return@submit Outcome.Superseded
+            val resumed = it.resume().toOutcome()
+            if (resumed !is Outcome.Ok) return@submit resumed
+            confirmMotion(it, gen, RESUME_NEVER_RAN, MachineLink.SAFETY_KEY_OUT_RESUME)
+        }
+    }
+
+    /**
+     * Release the console's idle lockout outside a start, as the recovery GlassOS's boot init skips.
+     *
+     * [MachineLink] calls this the moment a console that had its key out, or was locked, comes back
+     * to IDLE — so the console is ready the way it would have been after a clean boot, including for
+     * a start from the console's own buttons. Not a motion command, and not reported as the last
+     * command outcome: a rider's Start is what the overlay describes, not housekeeping.
+     */
+    fun releaseIdleLockout(onDone: ((Outcome) -> Unit)? = null) =
+        submit("Release idle lockout", onDone = onDone, reportsOutcome = false) {
+            it.releaseIdleLockout().toOutcome()
+        }
 
     /**
      * Stop the belt, ahead of everything else.

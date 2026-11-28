@@ -163,7 +163,7 @@ class SpikeBridge(private val context: Context) : MethodChannel.MethodCallHandle
 
                 // --- Now playing: read the current session and drive its transport ---
                 "nowPlaying" -> result.success(nowPlaying())
-                "nowPlayingArtwork" -> result.success(nowPlayingArtwork())
+                "nowPlayingArtwork" -> nowPlayingArtwork(result)
                 "mediaPlayPause" -> result.success(MediaNowPlaying.playPause(context))
                 "mediaSkipNext" -> result.success(MediaNowPlaying.skipNext(context))
                 "mediaSkipPrevious" -> result.success(MediaNowPlaying.skipPrevious(context))
@@ -839,11 +839,23 @@ class SpikeBridge(private val context: Context) : MethodChannel.MethodCallHandle
         )
     }
 
-    private fun nowPlayingArtwork(): ByteArray? {
-        val art = MediaNowPlaying.artwork(context) ?: return null
-        return ByteArrayOutputStream().use { out ->
-            art.compress(Bitmap.CompressFormat.PNG, 100, out)
-            out.toByteArray()
+    /** PNG-encoding full album art is slow enough to drop frames, so it runs beside the icons. */
+    private fun nowPlayingArtwork(result: MethodChannel.Result) {
+        val art = MediaNowPlaying.artwork(context)
+        if (art == null) {
+            result.success(null)
+            return
+        }
+        iconExecutor.execute {
+            try {
+                val bytes = ByteArrayOutputStream().use { out ->
+                    art.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    out.toByteArray()
+                }
+                mainHandler.post { result.success(bytes) }
+            } catch (t: Throwable) {
+                mainHandler.post { result.error("SPIKE_ERROR", t.message, t.stackTraceToString()) }
+            }
         }
     }
 

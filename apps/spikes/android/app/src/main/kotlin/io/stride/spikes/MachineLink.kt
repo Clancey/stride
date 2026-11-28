@@ -171,6 +171,22 @@ object MachineLink {
     const val SAFETY_KEY_NOTICE: String =
         "The safety key is the only emergency stop. Stride's stop is best-effort."
 
+    /**
+     * The console reporting its safety key unclipped. Said plainly because the console's own screen
+     * does not: on a Commercial 1750 a key-out console looks idle, refuses every start, and the
+     * only sign of why was a refusal Stride used to word as a stuck workout.
+     */
+    const val SAFETY_KEY_OUT_NOTICE: String =
+        "The safety key is out. Clip it back onto the console to start or resume."
+
+    /** A Start refused because the key is out. Compared by identity in the overlay's refusal card. */
+    const val SAFETY_KEY_OUT_START: String =
+        "The safety key is out. Clip it back onto the console, then press Start."
+
+    /** A Resume refused because the key is out. Compared by identity in the overlay's refusal card. */
+    const val SAFETY_KEY_OUT_RESUME: String =
+        "The safety key is out. Clip it back onto the console, then tap Resume."
+
     /** What a disabled machine control says when someone taps it. It must never just swallow it. */
     const val CONTROL_LOCKED_NOTICE: String =
         "Stride can't reach the console right now. Use the console's own controls."
@@ -347,6 +363,7 @@ object MachineLink {
         get() = when {
             consoleStarting -> CONSOLE_STARTING_NOTICE
             consoleDetached -> CONSOLE_DETACHED_NOTICE
+            safetyKeyOut -> SAFETY_KEY_OUT_NOTICE
             status == Status.LINKED -> SAFETY_KEY_NOTICE
             else -> CANNOT_READ_NOTICE
         }
@@ -736,6 +753,10 @@ object MachineLink {
     val consoleDetached: Boolean
         get() = fresh()?.consoleState == GlassOsClient.ConsoleState.DISCONNECTED_NAME
 
+    /** True when a fresh read says the console's safety key is out. Positive knowledge only. */
+    val safetyKeyOut: Boolean
+        get() = fresh()?.consoleState == GlassOsClient.ConsoleState.SAFETY_KEY_REMOVED_NAME
+
     /**
      * True when the console says it has no treadmill, but has not yet had time to find one.
      *
@@ -766,6 +787,7 @@ object MachineLink {
         get() = when {
             consoleStarting -> CONSOLE_STARTING_REASON
             consoleDetached -> CONSOLE_DETACHED_REASON
+            safetyKeyOut -> SAFETY_KEY_OUT_NOTICE
             status == Status.LINKED ->
                 "Stride is linked to this machine. " +
                     "Speed, incline and fan respond here or on the console."
@@ -1604,6 +1626,31 @@ object MachineLink {
         workoutMotion.reset()
         everReportedMotion = false
         fanSeen = false
+        idleLockoutRecovery.reset()
+    }
+
+    /** See [IdleLockoutRecovery]. One per process; reset with the transport. */
+    private val idleLockoutRecovery = IdleLockoutRecovery()
+
+    /**
+     * Repeat GlassOS's boot-time idle-lockout release when the console comes back to IDLE from a
+     * state that could have left it locked, so the console is ready to start — from Stride or from
+     * its own buttons — the way it is after a clean boot.
+     *
+     * GlassOS only: the lockout is a GlassOS controller state, and the direct path's FitPro unlock
+     * is part of its own handshake. Not a motion command; see [MachineCommands.releaseIdleLockout].
+     */
+    private fun releaseIdleLockoutIfOwed(consoleState: String?) {
+        if (client == null) return
+        val dispatch = idleLockoutRecovery.observe(consoleState) ?: return
+        Log.i(TAG, "console is IDLE after a state that can leave it locked; releasing its idle lockout")
+        MachineCoordinator.releaseIdleLockout { outcome ->
+            idleLockoutRecovery.settled(
+                dispatch,
+                landed = outcome is MachineCoordinator.Outcome.Ok,
+                answered = outcome is MachineCoordinator.Outcome.Rejected,
+            )
+        }
     }
 
     private val poll = object : Runnable {
@@ -1656,6 +1703,7 @@ object MachineLink {
                     // edge or preset answers, then have an obsolete poll mutate the replacement link.
                     StrideSettings.resolveTransportFromReading()
                     WorkoutMachineCoupling.observeConsole(read.consoleState)
+                    releaseIdleLockoutIfOwed(read.consoleState)
                     fetchPresetsOnce()
                 } else {
                     if (StrideSettings.transport == StrideSettings.Transport.GLASSOS) {
@@ -2095,6 +2143,7 @@ object MachineLink {
         return when {
             consoleStarting -> CONSOLE_STARTING_NOTICE
             consoleDetached -> CONSOLE_DETACHED_NOTICE
+            safetyKeyOut -> SAFETY_KEY_OUT_NOTICE
             canCommand() -> CONTROL_NEEDS_WORKOUT_NOTICE
             else -> CONTROL_LOCKED_NOTICE
         }
