@@ -486,19 +486,25 @@ class GlassOsClient(private val context: Context) {
         /** The name for [DISCONNECTED], compared by callers that only hold the display string. */
         const val DISCONNECTED_NAME = "DISCONNECTED"
 
+        /** The console with its safety key unclipped. Nothing will start or resume from here. */
+        const val SAFETY_KEY_REMOVED = 6
+        const val SAFETY_KEY_REMOVED_NAME = "SAFETY_KEY_REMOVED"
+        const val IDLE_NAME = "IDLE"
+        const val LOCKED_NAME = "LOCKED"
+
         fun name(raw: Int?): String? = when (raw) {
             null -> null
             0 -> DISCONNECTED_NAME
             1 -> "CONSOLE_STATE_UNKNOWN"
-            2 -> "IDLE"
+            2 -> IDLE_NAME
             3 -> "WORKOUT"
             4 -> "PAUSED"
             5 -> "WORKOUT_RESULTS"
-            6 -> "SAFETY_KEY_REMOVED"
+            SAFETY_KEY_REMOVED -> SAFETY_KEY_REMOVED_NAME
             7 -> "WARM_UP"
             8 -> "COOL_DOWN"
             9 -> "RESUME"
-            10 -> "LOCKED"
+            10 -> LOCKED_NAME
             11 -> "DEMO"
             12 -> "SLEEP"
             13 -> "ERROR"

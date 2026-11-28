@@ -471,6 +471,42 @@ If it appears on every single workout you end, that is worth an issue rather tha
 likely means this console publishes no usable telemetry once a workout ends, which is a fact about
 the machine that belongs in the docs. Include the reason line from the card and a logcat capture.
 
+### The treadmill will not start after the safety key was out
+
+On a GlassOS console, if the key was out when it booted, GlassOS skips releasing its idle-mode
+lockout and never tries again. From then on, the console **acknowledges** every start and does
+nothing with it (`protocol/glassos/README.md`, "The safety key and the idle-mode lockout").
+
+From 1.2.5 Stride repairs this itself. It releases the lockout before every start, at the first
+IDLE of every connection, and at the first IDLE after the key comes back. It also checks that the
+belt actually began moving after an acknowledged start or resume. What the rider sees:
+
+| Card | Meaning | What to do |
+|---|---|---|
+| **Clip in the safety key** | the key is out, so nothing was sent | clip it in, then tap **Try again** (or **Resume** mid-workout) |
+| **The safety key is out** | the key came out mid-workout, and Stride paused to match | clip it in, then tap **Resume** |
+| **The treadmill didn't start** / **didn't resume**, "accepted … but" | acknowledged, but the console stayed at rest for four seconds | check the key, then try again; if it repeats, capture logs |
+
+Stride never resumes the belt on its own when the key goes back in. Resuming is always the rider's
+tap.
+
+On an older build, or to confirm by hand, release the lockout from the host with **the console
+IDLE and nobody on the belt**. The command itself moves nothing, but the next Start does:
+
+```bash
+adb -s <console> forward tcp:54321 tcp:54321
+grpcurl -insecure -cert client_cert.pem -key client_key.pem \
+  -import-path protocol/glassos -proto console/idlelockout/IdleModeLockoutService.proto \
+  -H client_id:com.ifit.eriador -d '{"state":"LOCK_STATE_UNLOCKED"}' \
+  127.0.0.1:54321 com.ifit.glassos.IdleModeLockoutService/SetIdleModeLockout
+# -> { "idleModeLockoutState": "LOCK_STATE_UNLOCKED" }
+adb -s <console> forward --remove tcp:54321
+```
+
+To find out which state the console is in, GlassOS logs the release and the refused start in
+`/sdcard/Android/data/com.ifit.glassos_service/files/.valinorlogs/log.latest.txt`. Grep it for
+`IdleModeLockout` and `Could not set CONSOLE_STATE`.
+
 ---
 
 ## 6. Permission grants used by the spike harness

@@ -89,7 +89,33 @@ interface MachineCommands {
 
     fun stop(): MachineAck
 
+    /**
+     * Release the console's idle-mode lockout, so a start it accepts is a start it acts on.
+     *
+     * GlassOS releases this lock once, at boot, and only if the console is IDLE at that moment. A
+     * console that boots with its safety key out stays locked after the key goes back in, and from
+     * then on it answers every `StartNewWorkout` with success while its motor controller silently
+     * refuses to leave IDLE. Nothing retries it but a client.
+     *
+     * Not a motion command: releasing the lock moves nothing, and on a console that was never
+     * locked it changes nothing. Only meaningful from IDLE — the console refuses it otherwise.
+     *
+     * Ok by default, for transports with no such lock (the direct path handles FitPro's own lockout
+     * in its handshake, and FTMS has none).
+     */
+    fun releaseIdleLockout(): MachineAck = MachineAck.Ok
+
     // ---- state ----
+
+    /**
+     * The console's own `ConsoleState` code ([GlassOsClient.ConsoleState]), read now.
+     *
+     * Asked after a start or resume the console acknowledged, because an acknowledgement is not
+     * proof: a locked GlassOS console replies success to `StartNewWorkout` and stays IDLE. Null
+     * means this transport cannot say, which callers must treat as "trust the acknowledgement"
+     * rather than as "not moving".
+     */
+    fun readConsoleState(): Int? = null
 
     /**
      * The console's workout state as a [GlassOsCommands] `WORKOUT_*` value, or null if unknown.

@@ -60,6 +60,37 @@ class GlassOsCommands(private val client: GlassOsClient) : MachineCommands {
 
     override fun stop(): MachineAck = command("WorkoutService", "Stop", ByteArray(0))
 
+    /**
+     * `IdleModeLockoutService/SetIdleModeLockout { state: UNLOCKED }`, the write GlassOS's own boot
+     * init makes and never retries.
+     *
+     * Captured on a Commercial 1750 that had booted with its key out: the console logged "Unable to
+     * set IdleModeLockoutState to UNLOCKED because the console is not IDLE, and is
+     * SAFETY_KEY_REMOVED", and every start after the key went back in was acknowledged and ignored.
+     * This exact request, sent once the console was IDLE, answered `10 01` and the console's log
+     * read "Changed IDLE_MODE_LOCKOUT from LOCKED to UNLOCKED"; the next start ran the belt.
+     *
+     * Written rather than read first: `GetIdleModeLockout` answered UNKNOWN on that same console
+     * while its controller was LOCKED, so the read cannot decide whether the write is needed.
+     */
+    override fun releaseIdleLockout(): MachineAck {
+        val raw = client.postRaw(
+            "IdleModeLockoutService",
+            "SetIdleModeLockout",
+            GlassOsWire.frame(GlassOsWire.encodeVarintField(1, IDLE_LOCKOUT_UNLOCKED)),
+            RELEASE_TIMEOUT_S,
+        ) ?: return MachineAck.NoAnswer("IdleModeLockoutService/SetIdleModeLockout: no reply")
+        return interpretIdleLockoutResult(GlassOsWire.parse(raw))
+    }
+
+    /**
+     * `GetConsoleState`, on the read timeout. Null when it did not answer; an answer with the field
+     * omitted is DISCONNECTED, for the proto3 reason [GlassOsClient.read] documents.
+     */
+    override fun readConsoleState(): Int? =
+        client.postRaw("ConsoleService", "GetConsoleState", GlassOsWire.EMPTY_FRAME)
+            ?.let { GlassOsWire.parse(it).enum(1) ?: GlassOsClient.ConsoleState.DISCONNECTED }
+
     // ---------------------------------------------------------- capabilities
 
     /**
@@ -216,9 +247,18 @@ class GlassOsCommands(private val client: GlassOsClient) : MachineCommands {
          * a state check is exactly the sort of constant that gets misread during a hardware bring-up.
          */
         const val WORKOUT_IDLE = 1
+
+        /**
+         * "Dead man's key": the safety key is out. Reported by `GetWorkoutState` on a console whose
+         * key is unclipped, and the console accepts neither a start nor a clearing stop from it.
+         */
+        const val WORKOUT_DMK = 2
         const val WORKOUT_RUNNING = 3
         const val WORKOUT_PAUSED = 4
         const val WORKOUT_RESULTS = 5
+
+        /** `IdleModeLockoutState.IDLE_MODE_LOCKOUT_STATE_UNLOCKED`, from IdleModeLockoutState.proto. */
+        const val IDLE_LOCKOUT_UNLOCKED = 1
 
         /** FanState values, from protocol/glassos settings/FanStateService.proto. */
         const val FAN_OFF = 0
@@ -247,6 +287,14 @@ class GlassOsCommands(private val client: GlassOsClient) : MachineCommands {
          * treadmill ignored them while the belt does what they asked.
          */
         const val COMMAND_TIMEOUT_S = 12L
+
+        /**
+         * How long the idle-lockout release may take. Shorter than a command's, because it is not
+         * one: it moves nothing, a miss is retried, and it runs on the worker ahead of a rider's
+         * Start, which must not spend most of its watchdog waiting on housekeeping. The slowest
+         * answer captured on a 1750 was 1.5 s.
+         */
+        const val RELEASE_TIMEOUT_S = 4L
     }
 }
 
@@ -270,4 +318,25 @@ internal fun interpretConnectionResult(fields: GlassOsWire.Fields): Int? {
     // tested against real captured bytes, and the caller has the context worth logging anyway.
     if (fields.hasField(1)) return null
     return fields.enum(2) ?: GlassOsClient.ConsoleState.DISCONNECTED
+}
+
+/**
+ * Read an `IdleModeLockoutResult`: a oneof of an `IFitError` (field 1) and the lockout state now in
+ * force (field 2).
+ *
+ * Only an explicit UNLOCKED is success. LOCKED is the console declining, and an empty reply is
+ * UNKNOWN (zero, omitted by proto3) — neither is evidence the lock came off, and reporting either as
+ * Ok would make the release look done on a console that will still ignore the next start.
+ *
+ * Pure for the same reason [interpretConnectionResult] is: tested against the bytes a real console
+ * returned.
+ */
+internal fun interpretIdleLockoutResult(fields: GlassOsWire.Fields): MachineAck {
+    if (fields.hasField(1)) {
+        return MachineAck.Refused("IdleModeLockoutService/SetIdleModeLockout: ${fields.errorDetail()}")
+    }
+    return when (val state = fields.enum(2)) {
+        GlassOsCommands.IDLE_LOCKOUT_UNLOCKED -> MachineAck.Ok
+        else -> MachineAck.Refused("IdleModeLockoutService/SetIdleModeLockout: lockout state ${state ?: 0}")
+    }
 }
